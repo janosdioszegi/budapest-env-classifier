@@ -24,14 +24,12 @@ with DAG(
         bash_command=f"{PYTHON} {PROJECT_ROOT}/scripts/extract.py {PROJECT_ROOT}"
     )
 
-    transform = BashOperator(
-        task_id="transform",
-        bash_command=f"{PYTHON} {PROJECT_ROOT}/scripts/transform.py {PROJECT_ROOT}"
+    transform_load = BashOperator(
+        task_id="transform_load",
+        bash_command=(
+            f"{PYTHON} {PROJECT_ROOT}/scripts/transform_load.py {PROJECT_ROOT} "
+            "\"{{ ti.xcom_pull(task_ids='extract') }}\""
+        )
     )
 
-    load = BashOperator(
-        task_id="load",
-        bash_command=f"{PYTHON} {PROJECT_ROOT}/scripts/load.py {PROJECT_ROOT}"
-    )
-
-    extract >> transform >> load
+    extract >> transform_load

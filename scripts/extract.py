@@ -25,19 +25,17 @@ params = {
     "locationReferencing": "shape"
 }
 
-try:
-    response = requests.get(URL, params=params, timeout=(3, 10))
-    response.raise_for_status()
-except requests.exceptions.RequestException as e:
-    print("API request failed:", e)
-    exit()
-
+response = requests.get(URL, params=params, timeout=(3, 30))
+response.raise_for_status()
 data = response.json()
 
 timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 file_path = os.path.join(DATA_DIR, f"raw_{timestamp}.json")
+tmp_path = file_path + ".tmp"
 
-with open(file_path, "w", encoding="utf-8") as f:
+
+with open(tmp_path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
+os.replace(tmp_path, file_path)
 
-print(f"Saved: {file_path}")
+print(file_path)
