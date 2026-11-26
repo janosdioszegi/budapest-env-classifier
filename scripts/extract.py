@@ -25,6 +25,9 @@ params = {
     "locationReferencing": "shape"
 }
 
+if os.getenv("HERE_DEEP_COVERAGE") == "1":
+    params["advancedFeatures"] = "deepCoverage"
+
 response = requests.get(URL, params=params, timeout=(3, 30))
 response.raise_for_status()
 data = response.json()
@@ -33,9 +36,7 @@ timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 file_path = os.path.join(DATA_DIR, f"raw_{timestamp}.json")
 tmp_path = file_path + ".tmp"
 
-
 with open(tmp_path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp_path, file_path)
-
 print(file_path)

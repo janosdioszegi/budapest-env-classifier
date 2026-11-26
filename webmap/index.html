@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forgalmi térkép – Budapest és Pest megye</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  html, body { height: 100%; margin: 0; font-family: system-ui, sans-serif; }
+  #map { height: 100%; }
+
+  .panel {
+    background: #fff;
+    padding: 8px 12px;
+    border-radius: 6px;
+    box-shadow: 0 1px 5px rgba(0, 0, 0, .3);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .panel h4 { margin: 0 0 4px; font-size: 13px; }
+  .legend-row { display: flex; align-items: center; gap: 8px; }
+  .legend-swatch { width: 22px; height: 5px; border-radius: 2px; }
+  #status { max-width: 320px; }
+  .muted { color: #666; }
+
+  #time-panel { width: 230px; }
+  #time-panel label { display: block; cursor: pointer; }
+  #time-panel .fields { margin: 6px 0 2px; }
+  #time-panel .fields label { cursor: default; margin-bottom: 4px; }
+  #time-panel input[type="datetime-local"] {
+    display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 2px 4px;
+  }
+  #time-panel button { margin-top: 6px; font: inherit; padding: 3px 10px; cursor: pointer; }
+  #time-error { color: #c62828; margin-top: 4px; }
+  #time-error:empty { display: none; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+// ---- Beállítások -----------------------------------------------------------
+
+// Ez alatt a nagyítás alatt csak a torlódott szakaszokat töltjük be,
+// különben több tízezer vonalat kellene egyszerre kirajzolni.
+const FULL_DETAIL_ZOOM = 12;
+const OVERVIEW_MIN_JAM = 4;
+
+// Intervallum mód határai órában (a szerver is ellenőrzi).
+const MIN_INTERVAL_HOURS = 1;
+const MAX_INTERVAL_HOURS = 4;
+
+const TIME_ZONE = "Europe/Budapest";
+
+// jam_factor (0–10) -> szín. 0 = szabad, 10 = lezárt út.
+const JAM_COLORS = [
+  { max: 2,  color: "#2e9e4f", label: "0–2 · szabad" },
+  { max: 4,  color: "#a3c93a", label: "2–4 · élénk" },
+  { max: 6,  color: "#f2c230", label: "4–6 · lassú" },
+  { max: 8,  color: "#f08a24", label: "6–8 · torlódás" },
+  { max: 10, color: "#d93025", label: "8–10 · dugó" },
+  { max: Infinity, color: "#7a0c0c", label: "10 · lezárva" },
+];
+
+function jamColor(jam) {
+  if (jam === null) return "#999";
+  for (const step of JAM_COLORS) {
+    if (jam < step.max) return step.color;
+  }
+  return JAM_COLORS[JAM_COLORS.length - 1].color;
+}
+
+// ---- Időkezelés ------------------------------------------------------------
+// A dátumválasztók budapesti helyi időt mutatnak "ÉÉÉÉ-HH-NNTÓÓ:PP" alakban,
+// a böngésző saját időzónájától függetlenül.
+
+function toLocalInput(date) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: TIME_ZONE,
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    }).formatToParts(date).map((p) => [p.type, p.value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+}
+
+// "ÉÉÉÉ-HH-NNTÓÓ:PP" -> percek egy közös nullponttól (csak különbségszámításhoz).
+function inputToMinutes(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value);
+  if (!m) return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 60000;
+}
+
+function formatTime(iso) {
+  return new Date(iso).toLocaleString("hu-HU", {
+    timeZone: TIME_ZONE,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit",
+  });
+}
+
+// ---- Térkép ----------------------------------------------------------------
+
+const map = L.map("map", {
+  preferCanvas: true,                       // canvas: sok vonalnál sokkal gyorsabb, mint az SVG
+  renderer: L.canvas({ tolerance: 6 }),     // könnyebb rákattintani a vékony vonalakra
+}).setView([47.4979, 19.0402], 13);
+
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution:
+    '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> közreműködők · Forgalom: HERE',
+}).addTo(map);
+
+const segmentLayer = L.layerGroup().addTo(map);
+
+// ---- Jelmagyarázat ---------------------------------------------------------
+
+const legend = L.control({ position: "bottomright" });
+legend.onAdd = function () {
+  const div = L.DomUtil.create("div", "panel");
+  div.innerHTML =
+    "<h4>Torlódás (jam factor)</h4>" +
+    JAM_COLORS.map(
+      (s) =>
+        `<div class="legend-row"><span class="legend-swatch" style="background:${s.color}"></span>${s.label}</div>`
+    ).join("");
+  return div;
+};
+legend.addTo(map);
+
+// ---- Állapotsor ------------------------------------------------------------
+
+const status = L.control({ position: "topright" });
+status.onAdd = function () {
+  const div = L.DomUtil.create("div", "panel");
+  div.id = "status";
+  div.textContent = "Betöltés…";
+  return div;
+};
+status.addTo(map);
+
+function setStatus(html) {
+  document.getElementById("status").innerHTML = html;
+}
+
+// ---- Időválasztó panel -----------------------------------------------------
+
+// Ami éppen a térképen van: { mode: "live" } | { mode: "at", at } | { mode: "interval", start, end }
+let timeQuery = { mode: "live" };
+
+const timePanel = L.control({ position: "topleft" });
+timePanel.onAdd = function () {
+  const div = L.DomUtil.create("div", "panel");
+  div.id = "time-panel";
+  div.innerHTML = `
+    <h4>Időszak</h4>
+    <label><input type="radio" name="time-mode" value="live" checked> Legfrissebb</label>
+    <label><input type="radio" name="time-mode" value="at"> Időpont</label>
+    <label><input type="radio" name="time-mode" value="interval"> Intervallum átlaga (1–4 óra)</label>
+
+    <div class="fields" id="at-fields" hidden>
+      <label>Időpont <input type="datetime-local" id="at-input" step="1800"></label>
+    </div>
+
+    <div class="fields" id="interval-fields" hidden>
+      <label>Kezdet <input type="datetime-local" id="start-input" step="1800"></label>
+      <label>Vége <input type="datetime-local" id="end-input" step="1800"></label>
+    </div>
+
+    <button type="button" id="apply-btn" hidden>Mutasd</button>
+    <div id="time-error"></div>
+  `;
+  // Ne mozduljon a térkép, ha a panelen kattintasz vagy görgetsz.
+  L.DomEvent.disableClickPropagation(div);
+  L.DomEvent.disableScrollPropagation(div);
+  return div;
+};
+timePanel.addTo(map);
+
+const $ = (id) => document.getElementById(id);
+
+function selectedMode() {
+  return document.querySelector('input[name="time-mode"]:checked').value;
+}
+
+function updatePanel() {
+  const mode = selectedMode();
+  $("at-fields").hidden = mode !== "at";
+  $("interval-fields").hidden = mode !== "interval";
+  $("apply-btn").hidden = mode === "live";
+  $("time-error").textContent = "";
+}
+
+function applyTimeSelection() {
+  const mode = selectedMode();
+  $("time-error").textContent = "";
+
+  if (mode === "live") {
+    timeQuery = { mode: "live" };
+  } else if (mode === "at") {
+    const at = $("at-input").value;
+    if (!at) {
+      $("time-error").textContent = "Válassz időpontot.";
+      return;
+    }
+    timeQuery = { mode: "at", at };
+  } else {
+    const start = $("start-input").value;
+    const end = $("end-input").value;
+    const startMin = inputToMinutes(start);
+    const endMin = inputToMinutes(end);
+    if (startMin === null || endMin === null) {
+      $("time-error").textContent = "Add meg a kezdetet és a végét is.";
+      return;
+    }
+    const hours = (endMin - startMin) / 60;
+    if (hours < MIN_INTERVAL_HOURS || hours > MAX_INTERVAL_HOURS) {
+      $("time-error").textContent =
+        `Az intervallum ${MIN_INTERVAL_HOURS} és ${MAX_INTERVAL_HOURS} óra között lehet (most: ${hours.toFixed(1)} óra).`;
+      return;
+    }
+    timeQuery = { mode: "interval", start, end };
+  }
+  loadTraffic();
+}
+
+document.querySelectorAll('input[name="time-mode"]').forEach((radio) =>
+  radio.addEventListener("change", () => {
+    updatePanel();
+    // A "Legfrissebb" azonnal vált, a másik kettő a Mutasd gombra.
+    if (selectedMode() === "live") applyTimeSelection();
+  })
+);
+$("apply-btn").addEventListener("click", applyTimeSelection);
+[$("at-input"), $("start-input"), $("end-input")].forEach((input) =>
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") applyTimeSelection();
+  })
+);
+
+// Ha a kezdet változik és a vége így érvénytelen lenne, a vége a kezdet + 1 óra lesz.
+$("start-input").addEventListener("change", () => {
+  const startMin = inputToMinutes($("start-input").value);
+  const endMin = inputToMinutes($("end-input").value);
+  if (startMin === null) return;
+  const hours = endMin === null ? NaN : (endMin - startMin) / 60;
+  if (!(hours >= MIN_INTERVAL_HOURS && hours <= MAX_INTERVAL_HOURS)) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec($("start-input").value);
+    const plusOneHour = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] + 1, +m[5]));
+    $("end-input").value = plusOneHour.toISOString().slice(0, 16);
+  }
+});
+
+// A dátumválasztók határai és alapértékei az első és az utolsó mérés alapján.
+async function initTimeInputs() {
+  try {
+    const response = await fetch("/api/range");
+    if (!response.ok) return;
+    const { first, last } = await response.json();
+    if (!first || !last) return;
+
+    const firstLocal = toLocalInput(new Date(first));
+    const lastDate = new Date(last);
+    const lastLocal = toLocalInput(lastDate);
+
+    for (const input of [$("at-input"), $("start-input"), $("end-input")]) {
+      input.min = firstLocal;
+      input.max = lastLocal;
+    }
+    $("at-input").value = lastLocal;
+    $("end-input").value = lastLocal;
+    $("start-input").value = toLocalInput(new Date(lastDate.getTime() - 2 * 3600 * 1000));
+  } catch {
+    // Ha nem sikerül, a mezők üresen maradnak, kézzel kitölthetők.
+  }
+}
+
+// ---- Adatbetöltés ----------------------------------------------------------
+
+function escapeHtml(text) {
+  const div = document.createElement("div");
+  div.textContent = text ?? "";
+  return div.innerHTML;
+}
+
+function kmh(metersPerSecond) {
+  // A HERE flow API m/s-ban adja a sebességet.
+  return metersPerSecond === null ? "–" : Math.round(metersPerSecond * 3.6);
+}
+
+function fmtJam(jam) {
+  return jam === null ? "–" : jam.toFixed(1);
+}
+
+function popupHtml(seg, isAverage) {
+  const [, jam, speed, freeFlow, road, maxJam, samples] = seg;
+  if (isAverage) {
+    return (
+      `<strong>${escapeHtml(road)}</strong><br>` +
+      `Átlagos jam factor: ${fmtJam(jam)}<br>` +
+      `Legmagasabb jam factor: ${fmtJam(maxJam)}<br>` +
+      `Átlagsebesség: ${kmh(speed)} km/h<br>` +
+      `Szabad áramlás: ${kmh(freeFlow)} km/h<br>` +
+      `<span class="muted">${samples} mérésből</span>`
+    );
+  }
+  return (
+    `<strong>${escapeHtml(road)}</strong><br>` +
+    `Jam factor: ${fmtJam(jam)}<br>` +
+    `Sebesség: ${kmh(speed)} km/h<br>` +
+    `Szabad áramlás: ${kmh(freeFlow)} km/h`
+  );
+}
+
+function statusHtml(data, overview, count) {
+  let text;
+  if (data.mode === "interval") {
+    text =
+      `<strong>Átlag:</strong> ${formatTime(data.start)} – ${formatTime(data.end)}<br>` +
+      `${data.measurements} mérési időpontból`;
+  } else {
+    text = `<strong>Mérés ideje:</strong> ${formatTime(data.measurement_time)}`;
+    if (data.requested) {
+      text += `<br><span class="muted">Kért időpont: ${formatTime(data.requested)}</span>`;
+    }
+  }
+  text += `<br>${count.toLocaleString("hu-HU")} szakasz`;
+
+  if (overview) {
+    const what = data.mode === "interval" ? "átlagosan torlódott" : "torlódott";
+    text += `<br><span class="muted">Áttekintő nézet: csak a ${what} szakaszok (jam ≥ ${OVERVIEW_MIN_JAM}). Nagyíts rá a teljes hálózathoz.</span>`;
+  }
+  if (data.truncated) {
+    text += `<br><span class="muted">Túl sok szakasz van a kivágásban, nem mind látszik. Nagyíts rá.</span>`;
+  }
+  return text;
+}
+
+let activeRequest = null;
+
+async function loadTraffic() {
+  // Ha közben tovább mozdult a térkép, a korábbi kérést eldobjuk.
+  if (activeRequest) activeRequest.abort();
+  activeRequest = new AbortController();
+
+  const bounds = map.getBounds();
+  const overview = map.getZoom() < FULL_DETAIL_ZOOM;
+
+  const params = new URLSearchParams({
+    south: bounds.getSouth(),
+    west: bounds.getWest(),
+    north: bounds.getNorth(),
+    east: bounds.getEast(),
+    min_jam: overview ? OVERVIEW_MIN_JAM : 0,
+  });
+  if (timeQuery.mode === "at") {
+    params.set("at", timeQuery.at);
+  } else if (timeQuery.mode === "interval") {
+    params.set("start", timeQuery.start);
+    params.set("end", timeQuery.end);
+  }
+
+  setStatus("Betöltés…");
+
+  let data;
+  try {
+    const response = await fetch(`/api/traffic?${params}`, {
+      signal: activeRequest.signal,
+    });
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`;
+      try {
+        detail = (await response.json()).detail ?? detail;
+      } catch { /* nem JSON a válasz */ }
+      throw new Error(detail);
+    }
+    data = await response.json();
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    setStatus(`Hiba az adatok betöltésekor: ${escapeHtml(err.message)}`);
+    return;
+  }
+
+  segmentLayer.clearLayers();
+
+  if (data.message) {
+    setStatus(escapeHtml(data.message));
+    return;
+  }
+
+  const isAverage = data.mode === "interval";
+
+  // A torlódott szakaszok kerüljenek felülre: növekvő jam_factor szerint rajzolunk.
+  const segments = data.segments.sort((a, b) => (a[1] ?? 0) - (b[1] ?? 0));
+
+  for (const seg of segments) {
+    const [lines, jam] = seg;
+    // A szerver [lng, lat] párokat küld (GeoJSON), a Leaflet [lat, lng]-t vár.
+    const latlngs = lines.map((line) => line.map(([lng, lat]) => [lat, lng]));
+    L.polyline(
+      latlngs,
+      { color: jamColor(jam), weight: jam >= 6 ? 4 : 3, opacity: 0.9 }
+    )
+      .bindPopup(() => popupHtml(seg, isAverage))
+      .addTo(segmentLayer);
+  }
+
+  setStatus(statusHtml(data, overview, segments.length));
+}
+
+// Mozgatás/nagyítás után kis késleltetéssel töltünk újra (a kiválasztott időszakkal).
+let reloadTimer = null;
+map.on("moveend", () => {
+  clearTimeout(reloadTimer);
+  reloadTimer = setTimeout(loadTraffic, 250);
+});
+
+// Újratöltéskor a böngésző visszaállíthatja a rádiógombot; induláskor mindig a legfrissebb.
+document.querySelector('input[name="time-mode"][value="live"]').checked = true;
+updatePanel();
+
+initTimeInputs();
+loadTraffic();
+</script>
+</body>
+</html>
