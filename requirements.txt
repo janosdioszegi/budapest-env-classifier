@@ -4,3 +4,7 @@ psycopg2-binary
 apache-airflow
 fastapi
 uvicorn
+numpy
+scipy
+tifffile
+pillow

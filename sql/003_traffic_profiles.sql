@@ -1,18 +1,3 @@
--- Jellemző forgalmi értékek szakaszonként és hatszögenként.
--- Materializált nézetek: naponta egyszer frissülnek
--- (scripts/refresh_profiles.py, az Airflow karbantartó DAG-jából).
---
--- Időablakok budapesti helyi idő szerint:
---   weekday_am_peak  hétköznap 7:00–8:59
---   weekday_pm_peak  hétköznap 16:00–17:59
---   weekday_all      hétköznap egész nap
---   weekend_all      hétvége egész nap
--- Az utolsó 90 nap méréseiből számol (gördülő ablak).
---
--- avg_slowdown a régi congestion_index helyett: 1 - sebesség / szabad sebesség,
--- 0 = szabad áramlás, 1 = áll a forgalom.
-
--- 1. Melyik szakasz mekkora hosszban esik melyik hatszögbe.
 CREATE MATERIALIZED VIEW IF NOT EXISTS segment_hex_overlap AS
 SELECT segment_id, hex_id, length_m
 FROM (
@@ -29,7 +14,6 @@ WHERE length_m > 0;
 CREATE UNIQUE INDEX IF NOT EXISTS segment_hex_overlap_uq
     ON segment_hex_overlap (segment_id, hex_id);
 
--- 2. Szakaszonkénti átlagok időablakonként.
 CREATE MATERIALIZED VIEW IF NOT EXISTS segment_traffic_profile AS
 WITH m AS (
     SELECT segment_id,
@@ -61,9 +45,6 @@ GROUP BY m.segment_id, tw.time_window;
 CREATE UNIQUE INDEX IF NOT EXISTS segment_traffic_profile_uq
     ON segment_traffic_profile (segment_id, time_window);
 
--- 3. Hatszögenkénti, szakaszhosszal súlyozott átlag.
--- Csak azok a szakaszok számítanak, amelyeknek az adott ablakban
--- legalább 12 mérésük van, hogy pár véletlen minta ne torzítson.
 CREATE MATERIALIZED VIEW IF NOT EXISTS hex_traffic_profile AS
 SELECT o.hex_id,
        p.time_window,

@@ -33,6 +33,9 @@
   #time-panel button { margin-top: 6px; font: inherit; padding: 3px 10px; cursor: pointer; }
   #time-error { color: #c62828; margin-top: 4px; }
   #time-error:empty { display: none; }
+
+  #layer-panel { width: 230px; }
+  #layer-panel label { display: block; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -40,8 +43,11 @@
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
+
 const FULL_DETAIL_ZOOM = 12;
 const OVERVIEW_MIN_JAM = 4;
+const DETAIL_MIN_JAM = 2;
+
 const MIN_INTERVAL_HOURS = 1;
 const MAX_INTERVAL_HOURS = 4;
 
@@ -63,7 +69,6 @@ function jamColor(jam) {
   }
   return JAM_COLORS[JAM_COLORS.length - 1].color;
 }
-
 
 function toLocalInput(date) {
   const parts = Object.fromEntries(
@@ -90,7 +95,6 @@ function formatTime(iso) {
   });
 }
 
-
 const map = L.map("map", {
   preferCanvas: true,
   renderer: L.canvas({ tolerance: 6 }),
@@ -107,12 +111,14 @@ const segmentLayer = L.layerGroup().addTo(map);
 const legend = L.control({ position: "bottomright" });
 legend.onAdd = function () {
   const div = L.DomUtil.create("div", "panel");
+  div.id = "traffic-legend";
   div.innerHTML =
     "<h4>Torlódás (jam factor)</h4>" +
-    JAM_COLORS.map(
+    JAM_COLORS.filter((s) => s.max > DETAIL_MIN_JAM).map(
       (s) =>
         `<div class="legend-row"><span class="legend-swatch" style="background:${s.color}"></span>${s.label}</div>`
-    ).join("");
+    ).join("") +
+    `<div class="muted">${DETAIL_MIN_JAM} alatt (szabad) nincs jelölve</div>`;
   return div;
 };
 legend.addTo(map);
@@ -129,8 +135,6 @@ status.addTo(map);
 function setStatus(html) {
   document.getElementById("status").innerHTML = html;
 }
-
-
 let timeQuery = { mode: "live" };
 
 const timePanel = L.control({ position: "topleft" });
@@ -160,6 +164,21 @@ timePanel.onAdd = function () {
   return div;
 };
 timePanel.addTo(map);
+
+const layerPanel = L.control({ position: "topleft" });
+layerPanel.onAdd = function () {
+  const div = L.DomUtil.create("div", "panel");
+  div.id = "layer-panel";
+  div.innerHTML = `
+    <h4>Rétegek</h4>
+    <label><input type="checkbox" id="traffic-toggle" checked> Forgalom</label>
+    <label><input type="checkbox" id="noise-toggle"> Zaj (45 dB felett)</label>
+  `;
+  L.DomEvent.disableClickPropagation(div);
+  L.DomEvent.disableScrollPropagation(div);
+  return div;
+};
+layerPanel.addTo(map);
 
 const $ = (id) => document.getElementById(id);
 
@@ -205,7 +224,7 @@ function applyTimeSelection() {
     }
     timeQuery = { mode: "interval", start, end };
   }
-  loadTraffic();
+  refreshAll();
 }
 
 document.querySelectorAll('input[name="time-mode"]').forEach((radio) =>
@@ -254,7 +273,6 @@ async function initTimeInputs() {
   } catch {
   }
 }
-
 
 function escapeHtml(text) {
   const div = document.createElement("div");
@@ -316,42 +334,54 @@ function statusHtml(data, overview, count) {
 
 let activeRequest = null;
 
-async function loadTraffic() {
-  if (activeRequest) activeRequest.abort();
-  activeRequest = new AbortController();
-
-  const bounds = map.getBounds();
-  const overview = map.getZoom() < FULL_DETAIL_ZOOM;
-
-  const params = new URLSearchParams({
-    south: bounds.getSouth(),
-    west: bounds.getWest(),
-    north: bounds.getNorth(),
-    east: bounds.getEast(),
-    min_jam: overview ? OVERVIEW_MIN_JAM : 0,
-  });
+function addTimeParams(params) {
   if (timeQuery.mode === "at") {
     params.set("at", timeQuery.at);
   } else if (timeQuery.mode === "interval") {
     params.set("start", timeQuery.start);
     params.set("end", timeQuery.end);
   }
+  return params;
+}
+
+async function fetchJson(url, signal) {
+  const response = await fetch(url, { signal });
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      detail = (await response.json()).detail ?? detail;
+    } catch {}
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+async function loadTraffic() {
+  if (activeRequest) activeRequest.abort();
+
+  if (!$("traffic-toggle").checked) {
+    segmentLayer.clearLayers();
+    setStatus('<span class="muted">Forgalmi réteg kikapcsolva.</span>');
+    return;
+  }
+  activeRequest = new AbortController();
+
+  const bounds = map.getBounds();
+  const overview = map.getZoom() < FULL_DETAIL_ZOOM;
+
+  const params = addTimeParams(new URLSearchParams({
+    south: bounds.getSouth(),
+    west: bounds.getWest(),
+    north: bounds.getNorth(),
+    east: bounds.getEast(),
+    min_jam: overview ? OVERVIEW_MIN_JAM : DETAIL_MIN_JAM,
+  }));
 
   setStatus("Betöltés…");
 
   let data;
   try {
-    const response = await fetch(`/api/traffic?${params}`, {
-      signal: activeRequest.signal,
-    });
-    if (!response.ok) {
-      let detail = `HTTP ${response.status}`;
-      try {
-        detail = (await response.json()).detail ?? detail;
-      } catch {}
-      throw new Error(detail);
-    }
-    data = await response.json();
+    data = await fetchJson(`/api/traffic?${params}`, activeRequest.signal);
   } catch (err) {
     if (err.name === "AbortError") return;
     setStatus(`Hiba az adatok betöltésekor: ${escapeHtml(err.message)}`);
@@ -374,13 +404,113 @@ async function loadTraffic() {
     const latlngs = lines.map((line) => line.map(([lng, lat]) => [lat, lng]));
     L.polyline(
       latlngs,
-      { color: jamColor(jam), weight: jam >= 6 ? 4 : 3, opacity: 0.9 }
+      {
+        color: jamColor(jam),
+        weight: jam >= 6 ? 4 : 3,
+        opacity: 0.9,
+        bubblingMouseEvents: false,
+      }
     )
       .bindPopup(() => popupHtml(seg, isAverage))
       .addTo(segmentLayer);
   }
 
   setStatus(statusHtml(data, overview, segments.length));
+}
+
+$("traffic-toggle").addEventListener("change", (e) => {
+  const legendEl = $("traffic-legend");
+  if (legendEl) legendEl.style.display = e.target.checked ? "" : "none";
+  loadTraffic();
+});
+
+map.createPane("noiseOverlay").style.zIndex = 350;
+
+let noiseLayer = null;
+let noiseMeta = null;
+
+const noiseLegend = L.control({ position: "bottomleft" });
+noiseLegend.onAdd = function () {
+  const div = L.DomUtil.create("div", "panel");
+  div.id = "noise-legend";
+  return div;
+};
+
+function noiseLegendHtml(meta) {
+  const rows = meta.band_labels
+    .map((label, i) => ({ label, color: meta.band_colors[i], i }))
+    .filter((band) => band.i >= meta.display_min_band)
+    .reverse()
+    .map((band) =>
+      `<div class="legend-row"><span class="legend-swatch" style="background:${band.color};height:10px"></span>${band.label} dB</div>`
+    )
+    .join("");
+  return (
+    "<h4>Zajterhelés, Lden (dB)</h4>" +
+    rows +
+    '<div class="muted">45 dB alatt nincs jelölve</div>' +
+    '<div class="muted">közúti, vasúti, repülési és üzemi zaj együtt</div>' +
+    '<div class="muted">kattints a térképre a pontos sávért</div>'
+  );
+}
+
+async function setNoiseEnabled(enabled) {
+  if (!enabled) {
+    if (noiseLayer) noiseLayer.remove();
+    noiseLegend.remove();
+    if (noiseMeta) map.attributionControl.removeAttribution(noiseMeta.source);
+    return;
+  }
+
+  noiseLegend.addTo(map);
+  $("noise-legend").textContent = "Betöltés…";
+  try {
+    noiseMeta = noiseMeta ?? (await fetchJson("/api/noise/meta"));
+  } catch (err) {
+    $("noise-legend").innerHTML = `Zajréteg: ${escapeHtml(err.message)}`;
+    return;
+  }
+
+  const bounds = [[noiseMeta.south, noiseMeta.west], [noiseMeta.north, noiseMeta.east]];
+  noiseLayer = noiseLayer ?? L.imageOverlay("/api/noise/overlay.png", bounds, {
+    pane: "noiseOverlay",
+    opacity: 0.55,
+  });
+  noiseLayer.addTo(map);
+  map.attributionControl.addAttribution(noiseMeta.source);
+  $("noise-legend").innerHTML = noiseLegendHtml(noiseMeta);
+}
+
+map.on("click", async (e) => {
+  if (!$("noise-toggle").checked) return;
+  const { lat, lng } = e.latlng;
+  let data;
+  try {
+    data = await fetchJson(`/api/noise/at?lat=${lat}&lng=${lng}`);
+  } catch {
+    return;
+  }
+  if (!data.inside) return;
+
+  const [total, ...sources] = data.layers;
+  const fmt = (layer) => (layer.label ? `${layer.label} dB` : "nincs adat");
+  const rows = sources
+    .map((layer) => `<tr><td>${escapeHtml(layer.layer)}</td><td>${fmt(layer)}</td></tr>`)
+    .join("");
+  L.popup()
+    .setLatLng(e.latlng)
+    .setContent(
+      `<strong>Zajterhelés (Lden): ${fmt(total)}</strong>` +
+      `<table style="margin-top:4px">${rows}</table>` +
+      '<span class="muted">Stratégiai zajtérkép, 2017</span>'
+    )
+    .openOn(map);
+});
+
+$("noise-toggle").addEventListener("change", (e) => setNoiseEnabled(e.target.checked));
+
+function refreshAll() {
+  loadTraffic();
 }
 
 let reloadTimer = null;
@@ -390,10 +520,12 @@ map.on("moveend", () => {
 });
 
 document.querySelector('input[name="time-mode"][value="live"]').checked = true;
+$("traffic-toggle").checked = true;
+$("noise-toggle").checked = false;
 updatePanel();
 
 initTimeInputs();
-loadTraffic();
+refreshAll();
 </script>
 </body>
 </html>

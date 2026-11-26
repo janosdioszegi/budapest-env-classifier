@@ -1,12 +1,16 @@
 import sys
 import time
 
-from transform_load import connect
+from db import connect
 
 VIEWS = [
     "segment_hex_overlap",
     "segment_traffic_profile",
     "hex_traffic_profile",
+    "air_grid_profile",
+    "air_station_profile",
+    "air_grid_index",
+    "air_station_index",
 ]
 
 
