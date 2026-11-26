@@ -14,11 +14,6 @@ SCRIPTS = f"{PROJECT_ROOT}/scripts"
 
 
 def notify_failure(context):
-    """Hiba esetén push értesítés az ntfy.sh-n keresztül (telefonos app is van hozzá).
-
-    A témanevet a .env NTFY_TOPIC sora adja; ha nincs megadva, csak a logba ír.
-    A témanév nyilvános csatorna: legyen hosszú és véletlenszerű.
-    """
     ti = context.get("task_instance") or context.get("ti")
     dag_id = getattr(ti, "dag_id", "?")
     task_id = getattr(ti, "task_id", "?")
@@ -75,7 +70,7 @@ with DAG(
     dag_id="traffic_daily_maintenance",
     default_args=default_args,
     start_date=pendulum.datetime(2025, 1, 1, tz="Europe/Budapest"),
-    schedule="17 3 * * *",  # minden nap 03:17-kor, budapesti idő szerint
+    schedule="00 3 * * *",
     catchup=False,
     is_paused_upon_creation=True,
 ) as maintenance_dag:

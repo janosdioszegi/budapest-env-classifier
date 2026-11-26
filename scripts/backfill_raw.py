@@ -29,7 +29,7 @@ def main():
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 measurement_time = get_measurement_time(data, path)
-            except (OSError, ValueError) as e:  # a JSONDecodeError is ValueError
+            except (OSError, ValueError) as e:
                 print(f"[{i}/{len(files)}] {name}: SKIPPED ({e})")
                 skipped += 1
                 continue

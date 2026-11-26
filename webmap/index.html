@@ -40,20 +40,13 @@
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-// ---- Beállítások -----------------------------------------------------------
-
-// Ez alatt a nagyítás alatt csak a torlódott szakaszokat töltjük be,
-// különben több tízezer vonalat kellene egyszerre kirajzolni.
 const FULL_DETAIL_ZOOM = 12;
 const OVERVIEW_MIN_JAM = 4;
-
-// Intervallum mód határai órában (a szerver is ellenőrzi).
 const MIN_INTERVAL_HOURS = 1;
 const MAX_INTERVAL_HOURS = 4;
 
 const TIME_ZONE = "Europe/Budapest";
 
-// jam_factor (0–10) -> szín. 0 = szabad, 10 = lezárt út.
 const JAM_COLORS = [
   { max: 2,  color: "#2e9e4f", label: "0–2 · szabad" },
   { max: 4,  color: "#a3c93a", label: "2–4 · élénk" },
@@ -71,9 +64,6 @@ function jamColor(jam) {
   return JAM_COLORS[JAM_COLORS.length - 1].color;
 }
 
-// ---- Időkezelés ------------------------------------------------------------
-// A dátumválasztók budapesti helyi időt mutatnak "ÉÉÉÉ-HH-NNTÓÓ:PP" alakban,
-// a böngésző saját időzónájától függetlenül.
 
 function toLocalInput(date) {
   const parts = Object.fromEntries(
@@ -86,7 +76,6 @@ function toLocalInput(date) {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 }
 
-// "ÉÉÉÉ-HH-NNTÓÓ:PP" -> percek egy közös nullponttól (csak különbségszámításhoz).
 function inputToMinutes(value) {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value);
   if (!m) return null;
@@ -101,11 +90,10 @@ function formatTime(iso) {
   });
 }
 
-// ---- Térkép ----------------------------------------------------------------
 
 const map = L.map("map", {
-  preferCanvas: true,                       // canvas: sok vonalnál sokkal gyorsabb, mint az SVG
-  renderer: L.canvas({ tolerance: 6 }),     // könnyebb rákattintani a vékony vonalakra
+  preferCanvas: true,
+  renderer: L.canvas({ tolerance: 6 }),
 }).setView([47.4979, 19.0402], 13);
 
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
@@ -115,8 +103,6 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
 }).addTo(map);
 
 const segmentLayer = L.layerGroup().addTo(map);
-
-// ---- Jelmagyarázat ---------------------------------------------------------
 
 const legend = L.control({ position: "bottomright" });
 legend.onAdd = function () {
@@ -131,8 +117,6 @@ legend.onAdd = function () {
 };
 legend.addTo(map);
 
-// ---- Állapotsor ------------------------------------------------------------
-
 const status = L.control({ position: "topright" });
 status.onAdd = function () {
   const div = L.DomUtil.create("div", "panel");
@@ -146,9 +130,7 @@ function setStatus(html) {
   document.getElementById("status").innerHTML = html;
 }
 
-// ---- Időválasztó panel -----------------------------------------------------
 
-// Ami éppen a térképen van: { mode: "live" } | { mode: "at", at } | { mode: "interval", start, end }
 let timeQuery = { mode: "live" };
 
 const timePanel = L.control({ position: "topleft" });
@@ -173,7 +155,6 @@ timePanel.onAdd = function () {
     <button type="button" id="apply-btn" hidden>Mutasd</button>
     <div id="time-error"></div>
   `;
-  // Ne mozduljon a térkép, ha a panelen kattintasz vagy görgetsz.
   L.DomEvent.disableClickPropagation(div);
   L.DomEvent.disableScrollPropagation(div);
   return div;
@@ -230,7 +211,6 @@ function applyTimeSelection() {
 document.querySelectorAll('input[name="time-mode"]').forEach((radio) =>
   radio.addEventListener("change", () => {
     updatePanel();
-    // A "Legfrissebb" azonnal vált, a másik kettő a Mutasd gombra.
     if (selectedMode() === "live") applyTimeSelection();
   })
 );
@@ -241,7 +221,6 @@ $("apply-btn").addEventListener("click", applyTimeSelection);
   })
 );
 
-// Ha a kezdet változik és a vége így érvénytelen lenne, a vége a kezdet + 1 óra lesz.
 $("start-input").addEventListener("change", () => {
   const startMin = inputToMinutes($("start-input").value);
   const endMin = inputToMinutes($("end-input").value);
@@ -254,7 +233,6 @@ $("start-input").addEventListener("change", () => {
   }
 });
 
-// A dátumválasztók határai és alapértékei az első és az utolsó mérés alapján.
 async function initTimeInputs() {
   try {
     const response = await fetch("/api/range");
@@ -274,11 +252,9 @@ async function initTimeInputs() {
     $("end-input").value = lastLocal;
     $("start-input").value = toLocalInput(new Date(lastDate.getTime() - 2 * 3600 * 1000));
   } catch {
-    // Ha nem sikerül, a mezők üresen maradnak, kézzel kitölthetők.
   }
 }
 
-// ---- Adatbetöltés ----------------------------------------------------------
 
 function escapeHtml(text) {
   const div = document.createElement("div");
@@ -287,7 +263,6 @@ function escapeHtml(text) {
 }
 
 function kmh(metersPerSecond) {
-  // A HERE flow API m/s-ban adja a sebességet.
   return metersPerSecond === null ? "–" : Math.round(metersPerSecond * 3.6);
 }
 
@@ -342,7 +317,6 @@ function statusHtml(data, overview, count) {
 let activeRequest = null;
 
 async function loadTraffic() {
-  // Ha közben tovább mozdult a térkép, a korábbi kérést eldobjuk.
   if (activeRequest) activeRequest.abort();
   activeRequest = new AbortController();
 
@@ -374,7 +348,7 @@ async function loadTraffic() {
       let detail = `HTTP ${response.status}`;
       try {
         detail = (await response.json()).detail ?? detail;
-      } catch { /* nem JSON a válasz */ }
+      } catch {}
       throw new Error(detail);
     }
     data = await response.json();
@@ -393,12 +367,10 @@ async function loadTraffic() {
 
   const isAverage = data.mode === "interval";
 
-  // A torlódott szakaszok kerüljenek felülre: növekvő jam_factor szerint rajzolunk.
   const segments = data.segments.sort((a, b) => (a[1] ?? 0) - (b[1] ?? 0));
 
   for (const seg of segments) {
     const [lines, jam] = seg;
-    // A szerver [lng, lat] párokat küld (GeoJSON), a Leaflet [lat, lng]-t vár.
     const latlngs = lines.map((line) => line.map(([lng, lat]) => [lat, lng]));
     L.polyline(
       latlngs,
@@ -411,14 +383,12 @@ async function loadTraffic() {
   setStatus(statusHtml(data, overview, segments.length));
 }
 
-// Mozgatás/nagyítás után kis késleltetéssel töltünk újra (a kiválasztott időszakkal).
 let reloadTimer = null;
 map.on("moveend", () => {
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(loadTraffic, 250);
 });
 
-// Újratöltéskor a böngésző visszaállíthatja a rádiógombot; induláskor mindig a legfrissebb.
 document.querySelector('input[name="time-mode"][value="live"]').checked = true;
 updatePanel();
 

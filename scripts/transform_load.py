@@ -41,9 +41,6 @@ def connect():
 
 
 def get_measurement_time(data, raw_path):
-    """A mérés ideje: a HERE válasz sourceUpdated mezője, ha van,
-    különben az extract időpontja a fájlnévből (raw_YYYYmmdd_HHMMSS.json, UTC).
-    Így ugyanaz a fájl akárhányszor újratölthető duplikátum nélkül."""
     source_updated = data.get("sourceUpdated")
 
     if source_updated:
@@ -62,7 +59,6 @@ def get_measurement_time(data, raw_path):
 
 
 def _line_parts(links):
-    """A HERE linkek pontjaiból (lng, lat) listák; a 2 pontnál rövidebbek kimaradnak."""
     parts = []
     for link in links:
         coords = [
@@ -76,10 +72,6 @@ def _line_parts(links):
 
 
 def transform(data):
-    """Visszaad két szótárat, mindkettő geom_hash szerint kulcsolva:
-    segments:     hash -> (hash, road, length_m, wkt)
-    measurements: hash -> (speed, free_flow, jam_factor, confidence)
-    """
     segments = {}
     measurements = {}
 
@@ -100,8 +92,6 @@ def transform(data):
         if not parts:
             continue
 
-        # A szakasz azonosítója: út neve + ~1 m-re kerekített koordináták.
-        # Ugyanaz a szakasz minden futásnál ugyanazt a hash-t kapja.
         key = road + "|" + ";".join(
             ",".join(f"{lng:.5f} {lat:.5f}" for lng, lat in part) for part in parts
         )
@@ -109,7 +99,6 @@ def transform(data):
 
         length = location.get("length")
         if length is None:
-            # Csak azok a linkek számítanak, amelyek a geometriába is bekerültek.
             length = sum(
                 link.get("length") or 0
                 for link in links
@@ -132,8 +121,6 @@ def transform(data):
 
 
 def load(conn, segments, measurements, measurement_time):
-    """Beírja a szakaszokat és a méréseket. A tranzakciót a hívó kezeli.
-    Visszatér az újonnan beszúrt mérések számával."""
     from psycopg2.extras import execute_values
 
     with conn.cursor() as cur:
@@ -180,8 +167,6 @@ def main():
     measurement_time = get_measurement_time(data, raw_path)
     segments, measurements = transform(data)
 
-    # 0 használható szakasz = valami elromlott (API, kulcs, válaszformátum).
-    # Nem nulla kilépési kód -> a task piros lesz, és megy az értesítés.
     if not measurements:
         raise SystemExit(f"No valid segments in {raw_path}, failing the task.")
 
