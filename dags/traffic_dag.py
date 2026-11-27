@@ -88,3 +88,10 @@ with DAG(
         task_id="load_osm_poi",
         bash_command=f"{PYTHON} {SCRIPTS}/osm_poi.py {PROJECT_ROOT}",
     )
+
+    load_osm_routes = BashOperator(
+        task_id="load_osm_routes",
+        bash_command=f"{PYTHON} {SCRIPTS}/osm_routes.py {PROJECT_ROOT}",
+    )
+
+    load_osm_poi >> load_osm_routes

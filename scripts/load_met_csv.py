@@ -88,7 +88,7 @@ def parse_file(path):
 
 
 def sync_stations(cur, project_root):
-    path = os.path.join(project_root, "reference", "air_stations.csv")
+    path = os.path.join(project_root, "data", "reference", "air_stations.csv")
     if not os.path.exists(path):
         print("No reference/air_stations.csv, station metadata not updated.")
         return

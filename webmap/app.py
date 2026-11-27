@@ -149,26 +149,31 @@ def parse_time_query(at, start, end):
     return (parse_time(at, "időpont") if at else None), None, None
 
 
+def resolve_measurement_time(cur, at_dt):
+    """A legfrissebb mérés ideje, vagy a kért időponthoz legközelebbi (±30 perc).
+    Visszaad: (időpont vagy None, hibaüzenet vagy None)."""
+    if at_dt is None:
+        cur.execute("SELECT max(measurement_time) FROM traffic_measurements")
+    else:
+        cur.execute(
+            NEAREST_TIME_SQL,
+            (at_dt - SNAPSHOT_TOLERANCE, at_dt + SNAPSHOT_TOLERANCE, at_dt),
+        )
+    row = cur.fetchone()
+    measurement_time = row[0] if row else None
+    if measurement_time is not None:
+        return measurement_time, None
+    if at_dt is None:
+        return None, "Még nincs adat a traffic_measurements táblában."
+    return None, "Ennek az időpontnak a ±30 perces környezetében nincs mérés."
+
+
 def snapshot_view(at_dt, bbox, min_jam):
     conn = connect()
     try:
         with conn.cursor() as cur:
-            if at_dt is None:
-                cur.execute("SELECT max(measurement_time) FROM traffic_measurements")
-            else:
-                cur.execute(
-                    NEAREST_TIME_SQL,
-                    (at_dt - SNAPSHOT_TOLERANCE, at_dt + SNAPSHOT_TOLERANCE, at_dt),
-                )
-            row = cur.fetchone()
-            measurement_time = row[0] if row else None
-
+            measurement_time, message = resolve_measurement_time(cur, at_dt)
             if measurement_time is None:
-                message = (
-                    "Még nincs adat a traffic_measurements táblában."
-                    if at_dt is None
-                    else "Ennek az időpontnak a ±30 perces környezetében nincs mérés."
-                )
                 return {"mode": "snapshot", "requested": iso(at_dt), "measurement_time": None,
                         "segments": [], "truncated": False, "message": message}
 
@@ -216,6 +221,7 @@ def interval_view(start_dt, end_dt, bbox, min_jam):
         "message": None,
     }
 
+
 AIR_POLLUTANTS = {
     "PM10": ("pm10", "PM10"),
     "PM2.5": ("pm2_5", "PM2.5"),
@@ -256,6 +262,7 @@ STATION_ALL_POLLUTANTS_SQL = """
     JOIN air_stations s ON s.id = d.station_id
     WHERE d.day = %s AND s.geom IS NOT NULL
 """
+
 
 AIR_PERIODS = {"all", "last_365_days", "winter_half", "summer_half"}
 
@@ -544,6 +551,7 @@ def air_stations(cur, pollutant, at_dt, start_dt):
     }
 
 
+
 POI_CATEGORIES = [
     ("hospital", "Kórház"),
     ("clinic", "Rendelő / orvos"),
@@ -611,11 +619,93 @@ PARKS_NEAR_SQL = """
 """
 
 
+POI_ITEMS_SQL = """
+    WITH p AS (SELECT ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326) AS g)
+    SELECT poi.category, poi.name, ST_Distance(poi.geom::geography, p.g::geography) AS dist,
+           poi.osm_type, poi.osm_id
+    FROM poi CROSS JOIN p
+    WHERE ST_DWithin(poi.geom::geography, p.g::geography, %(radius)s)
+    ORDER BY dist
+"""
+
+STOP_LINES_SQL = """
+    WITH p AS (SELECT ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326) AS g)
+    SELECT DISTINCT poi.osm_type, poi.osm_id, poi.category, r.ref
+    FROM poi
+    CROSS JOIN p
+    JOIN transit_route_stops s
+      ON s.geom && ST_Expand(poi.geom, 0.003)
+     AND ST_DWithin(s.geom::geography, poi.geom::geography,
+                    CASE WHEN poi.category IN ('bus', 'tram') THEN 60 ELSE 150 END)
+    JOIN transit_routes r ON r.osm_id = s.route_id AND r.category = poi.category
+    WHERE poi.category IN ('bus', 'tram', 'metro', 'rail')
+      AND r.ref IS NOT NULL
+      AND ST_DWithin(poi.geom::geography, p.g::geography, %(radius)s)
+"""
+
+MAX_LIST_ITEMS = 60
+
+
+def line_sort_key(ref):
+    """Természetes sorrend: 4, 7E, 9, 16, 105, 973, M2, H5 (számok számként)."""
+    import re
+
+    parts = re.findall(r"\d+|\D+", ref)
+    return (not ref[0].isdigit(), [(0, int(p)) if p.isdigit() else (1, p) for p in parts])
+
+
+def poi_items(cur, params):
+    cur.execute(POI_ITEMS_SQL, params)
+    rows = cur.fetchall()
+
+    lines = {}
+    cur.execute("SELECT to_regclass('transit_routes') IS NOT NULL")
+    has_routes = cur.fetchone()[0]
+    if has_routes:
+        cur.execute(STOP_LINES_SQL, params)
+        for osm_type, osm_id, category, ref in cur.fetchall():
+            lines.setdefault((osm_type, osm_id, category), set()).add(ref)
+
+    by_category = {}
+    for category, name, dist, osm_type, osm_id in rows:
+        groups = by_category.setdefault(category, {})
+        key = (name or "").strip().lower() or None
+        group = groups.setdefault(key, {"name": name, "distance_m": round(dist), "count": 0,
+                                        "lines": set()})
+        group["count"] += 1
+        group["lines"] |= lines.get((osm_type, osm_id, category), set())
+
+    result = {}
+    for category, groups in by_category.items():
+        items = sorted(groups.values(), key=lambda g: g["distance_m"])
+        all_lines = set().union(*(g["lines"] for g in items))
+        for g in items:
+            g["lines"] = sorted(g["lines"], key=line_sort_key)
+        result[category] = {
+            "items": items[:MAX_LIST_ITEMS],
+            "more": max(0, len(items) - MAX_LIST_ITEMS),
+            "lines": sorted(all_lines, key=line_sort_key) if has_routes else None,
+        }
+    return result
+
+
 @app.get("/api/poi/near")
 def poi_near(lat: float, lng: float, radius: float = 1000):
+    check_radius(radius)
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            return poi_summary(cur, lat, lng, radius)
+    finally:
+        conn.close()
+
+
+def check_radius(radius):
     if not 100 <= radius <= 3000:
         raise HTTPException(400, "A sugár 100 és 3000 m között lehet.")
 
+
+def poi_summary(cur, lat, lng, radius):
     params = {
         "lat": lat,
         "lng": lng,
@@ -624,15 +714,12 @@ def poi_near(lat: float, lng: float, radius: float = 1000):
     }
     labels = dict(POI_CATEGORIES)
 
-    conn = connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(POI_NEAR_SQL, params)
-            rows = cur.fetchall()
-            cur.execute(PARKS_NEAR_SQL, params)
-            park_area, circle_area, park_name, park_dist = cur.fetchone()
-    finally:
-        conn.close()
+    cur.execute(POI_NEAR_SQL, params)
+    rows = cur.fetchall()
+    cur.execute(PARKS_NEAR_SQL, params)
+    park_area, circle_area, park_name, park_dist = cur.fetchone()
+    items = poi_items(cur, params)
+    empty = {"items": [], "more": 0, "lines": None}
 
     categories = [
         {
@@ -645,6 +732,7 @@ def poi_near(lat: float, lng: float, radius: float = 1000):
                 "lat": plat,
                 "lng": plng,
             },
+            **items.get(category, empty),
         }
         for category, name, dist, plat, plng, count in rows
     ]
@@ -662,6 +750,92 @@ def poi_near(lat: float, lng: float, radius: float = 1000):
         },
         "source": "© OpenStreetMap közreműködők (ODbL)",
     }
+
+
+SIMPLIFY_DEG = 0.0002
+
+
+def feature_collection(rows, keys):
+    return {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": json.loads(row[0]),
+                "properties": dict(zip(keys, row[1:])),
+            }
+            for row in rows
+        ],
+    }
+
+
+@app.get("/api/areas")
+def admin_areas():
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT ST_AsGeoJSON(ST_SimplifyPreserveTopology(geom, %s), 5), area_key, name, kind
+                FROM admin_areas
+                WHERE kind IN ('district', 'settlement')
+                """,
+                (SIMPLIFY_DEG,),
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    return feature_collection(rows, ["area_key", "name", "kind"])
+
+
+@app.get("/api/real-estate")
+def real_estate(year: int | None = None):
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            if year is None:
+                cur.execute("SELECT max(year) FROM real_estate_prices")
+                year = cur.fetchone()[0]
+            if year is None:
+                raise HTTPException(404, "Nincs lakásár-adat: futtasd a load_real_estate.py-t.")
+
+            cur.execute(
+                """
+                SELECT ST_AsGeoJSON(ST_SimplifyPreserveTopology(a.geom, %s), 5),
+                       a.area_key, a.name, p.total_price, p.total_n, p.total_rel_sd,
+                       p.house_price, p.house_n, p.condo_price, p.condo_n, p.panel_price, p.panel_n
+                FROM real_estate_prices p
+                JOIN admin_areas a ON a.area_key = p.area_key
+                WHERE p.year = %s AND p.street = ''
+                """,
+                (SIMPLIFY_DEG, year),
+            )
+            areas = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT ST_AsGeoJSON(s.geom, 5),
+                       s.street, s.area_key, p.total_price, p.total_n, p.total_rel_sd,
+                       p.house_price, p.house_n, p.condo_price, p.condo_n, p.panel_price, p.panel_n
+                FROM real_estate_prices p
+                JOIN real_estate_streets s ON s.area_key = p.area_key AND s.street = p.street
+                WHERE p.year = %s AND p.street <> ''
+                """,
+                (year,),
+            )
+            streets = cur.fetchall()
+    finally:
+        conn.close()
+
+    price_keys = ["total_price", "total_n", "total_rel_sd",
+                  "house_price", "house_n", "condo_price", "condo_n", "panel_price", "panel_n"]
+    return {
+        "year": year,
+        "areas": feature_collection(areas, ["area_key", "name"] + price_keys),
+        "streets": feature_collection(streets, ["street", "area_key"] + price_keys),
+        "source": f"KSH Ingatlanadattár {year}; határok és utcák: © OpenStreetMap közreműködők",
+    }
+
 
 NOISE_DIR = BASE_DIR.parent / "data" / "noise" / "web"
 _noise_cache = {}
@@ -697,6 +871,7 @@ def noise_overlay():
 
 @app.get("/api/noise/at")
 def noise_at(lat: float, lng: float):
+    """Egy pont zajsávja forrásonként (Lden). None = ott nincs adat."""
     meta, classes = noise_files()
     row = int((meta["north"] - lat) / meta["pixel_lat"])
     col = int((lng - meta["west"]) / meta["pixel_lon"])
@@ -715,7 +890,520 @@ def noise_at(lat: float, lng: float):
     return {"inside": True, "layers": layers}
 
 
+CIRCLE_CTE = """
+    c AS (
+        SELECT ST_Buffer(ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326)::geography,
+                         %(radius)s)::geometry AS g,
+               ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326) AS pt
+    )
+"""
+
+CIRCLE_SNAPSHOT_SQL = f"""
+    WITH {CIRCLE_CTE},
+    clipped AS (
+        SELECT s.id, s.road,
+               ST_CollectionExtract(ST_Intersection(s.geom, c.g), 2) AS geom
+        FROM road_segments s, c
+        WHERE ST_Intersects(s.geom, c.g)
+    )
+    SELECT ST_AsGeoJSON(ST_Multi(x.geom), 5), m.jam_factor, m.speed, m.free_flow, x.road,
+           NULL::real, NULL::int, ST_Length(x.geom::geography)
+    FROM clipped x
+    JOIN traffic_measurements m ON m.segment_id = x.id
+    WHERE m.measurement_time = %(time)s AND NOT ST_IsEmpty(x.geom)
+"""
+
+CIRCLE_INTERVAL_SQL = f"""
+    WITH {CIRCLE_CTE},
+    clipped AS (
+        SELECT s.id, s.road,
+               ST_CollectionExtract(ST_Intersection(s.geom, c.g), 2) AS geom
+        FROM road_segments s, c
+        WHERE ST_Intersects(s.geom, c.g)
+    )
+    SELECT ST_AsGeoJSON(ST_Multi(x.geom), 5),
+           avg(m.jam_factor), avg(m.speed), avg(m.free_flow), x.road,
+           max(m.jam_factor), count(*), ST_Length(x.geom::geography)
+    FROM clipped x
+    JOIN traffic_measurements m ON m.segment_id = x.id
+    WHERE m.measurement_time >= %(start)s AND m.measurement_time < %(end)s
+      AND NOT ST_IsEmpty(x.geom)
+    GROUP BY x.id, x.road, x.geom
+"""
+
+CIRCLE_PROFILE_SQL = f"""
+    WITH {CIRCLE_CTE},
+    clipped AS (
+        SELECT s.id,
+               ST_Length(ST_CollectionExtract(ST_Intersection(s.geom, c.g), 2)::geography) AS len
+        FROM road_segments s, c
+        WHERE ST_Intersects(s.geom, c.g)
+    )
+    SELECT p.time_window,
+           sum(x.len * p.avg_jam) / NULLIF(sum(x.len), 0),
+           sum(x.len * p.avg_slowdown) FILTER (WHERE p.avg_slowdown IS NOT NULL)
+               / NULLIF(sum(x.len) FILTER (WHERE p.avg_slowdown IS NOT NULL), 0),
+           sum(x.len)
+    FROM clipped x
+    JOIN segment_traffic_profile p ON p.segment_id = x.id
+    WHERE x.len > 0 AND p.avg_jam IS NOT NULL AND p.samples >= 12
+    GROUP BY p.time_window
+"""
+
+TRAFFIC_WINDOWS = [
+    ("weekday_am_peak", "Hétköznap 7–9"),
+    ("weekday_pm_peak", "Hétköznap 16–18"),
+    ("weekday_all", "Hétköznap egész nap"),
+    ("weekend_all", "Hétvége"),
+]
+
+CIRCLE_AIR_GRID_SQL = """
+    WITH p AS (SELECT ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326) AS g)
+    SELECT ST_Distance(gp.geom::geography, p.g::geography), i.score, i.components
+    FROM (
+        SELECT gp.* FROM air_grid_points gp, p ORDER BY gp.geom <-> p.g LIMIT 4
+    ) gp
+    CROSS JOIN p
+    JOIN air_grid_index i ON i.point_id = gp.id AND i.time_window = %(period)s
+"""
+
+CIRCLE_AIR_STATION_SQL = """
+    WITH p AS (SELECT ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326) AS g)
+    SELECT s.name, s.station_type, ST_Distance(s.geom::geography, p.g::geography) AS dist,
+           i.score, i.dominant, i.components
+    FROM air_stations s
+    CROSS JOIN p
+    JOIN air_station_index i ON i.station_id = s.id AND i.time_window = %(period)s
+    WHERE s.geom IS NOT NULL
+    ORDER BY dist
+    LIMIT 1
+"""
+
+CIRCLE_AREAS_SQL = f"""
+    WITH {CIRCLE_CTE}
+    SELECT a.area_key, a.name, a.kind,
+           ST_Area(ST_Intersection(a.geom, c.g)::geography) AS overlap_m2,
+           ST_Intersects(a.geom, c.pt) AS contains_center,
+           p.total_price, p.total_n
+    FROM admin_areas a
+    CROSS JOIN c
+    LEFT JOIN real_estate_prices p
+           ON p.area_key = a.area_key AND p.year = %(year)s AND p.street = ''
+    WHERE a.kind IN ('district', 'settlement') AND ST_Intersects(a.geom, c.g)
+    ORDER BY overlap_m2 DESC
+"""
+
+CIRCLE_STREETS_SQL = f"""
+    WITH {CIRCLE_CTE}
+    SELECT s.street, s.area_key, p.total_price, p.total_n
+    FROM real_estate_streets s
+    CROSS JOIN c
+    JOIN real_estate_prices p
+      ON p.area_key = s.area_key AND p.street = s.street AND p.year = %(year)s
+    WHERE ST_Intersects(s.geom, c.g) AND p.total_price IS NOT NULL
+    ORDER BY p.total_price DESC
+"""
+
+JAM_SLOW = 4
+JAM_CONGESTED = 6
+
+AIR_CATEGORIES = ["elfogadható", "közepes", "emelkedett"]
+
+
+def air_category(score):
+    return None if score is None else AIR_CATEGORIES[min(int(score), 2)]
+
+
+@app.get("/api/circle")
+def circle(
+    lat: float,
+    lng: float,
+    radius: float = 1000,
+    at: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    air_period: str = "last_365_days",
+):
+    check_radius(radius)
+    if air_period not in AIR_PERIODS:
+        raise HTTPException(400, f"Ismeretlen időszak: {air_period}")
+    at_dt, start_dt, end_dt = parse_time_query(at, start, end)
+    params = {"lat": lat, "lng": lng, "radius": radius}
+
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            result = {
+                "center": {"lat": lat, "lng": lng},
+                "radius_m": radius,
+                "traffic": circle_traffic(cur, params, at_dt, start_dt, end_dt),
+                "noise": circle_noise(lat, lng, radius),
+                "air": circle_air(cur, params, air_period),
+                "poi": poi_summary(cur, lat, lng, radius),
+                "real_estate": circle_real_estate(cur, params),
+                "classification": circle_classes(cur, params),
+                "crime": None,
+            }
+    finally:
+        conn.close()
+    return result
+
+
+def circle_traffic(cur, params, at_dt, start_dt, end_dt):
+    if start_dt:
+        cur.execute(INTERVAL_INFO_SQL, (start_dt, end_dt))
+        measurements, _, _ = cur.fetchone()
+        info = {"mode": "interval", "start": iso(start_dt), "end": iso(end_dt),
+                "measurements": measurements}
+        if not measurements:
+            return {**info, "segments": [], "message": "Ebben az intervallumban nincs mérés."}
+        cur.execute(CIRCLE_INTERVAL_SQL, {**params, "start": start_dt, "end": end_dt})
+    else:
+        measurement_time, message = resolve_measurement_time(cur, at_dt)
+        info = {"mode": "snapshot", "requested": iso(at_dt),
+                "measurement_time": iso(measurement_time)}
+        if measurement_time is None:
+            return {**info, "segments": [], "message": message}
+        cur.execute(CIRCLE_SNAPSHOT_SQL, {**params, "time": measurement_time})
+    rows = cur.fetchall()
+
+    segments = [
+        [json.loads(geojson)["coordinates"], jam, speed, free_flow, road, max_jam, samples,
+         round(length)]
+        for geojson, jam, speed, free_flow, road, max_jam, samples, length in rows
+    ]
+
+    measured = [(length, jam, speed, ff) for _, jam, speed, ff, _, _, _, length in rows
+                if jam is not None and length > 0]
+    total = sum(length for length, *_ in measured)
+    slowdown_rows = [(length, max(0.0, 1 - speed / ff)) for length, _, speed, ff in measured
+                     if speed is not None and ff]
+    slowdown_len = sum(length for length, _ in slowdown_rows)
+
+    stats = None
+    if total > 0:
+        stats = {
+            "road_length_km": round(total / 1000, 1),
+            "avg_jam": round(sum(length * jam for length, jam, _, _ in measured) / total, 2),
+            "avg_slowdown": round(sum(l * s for l, s in slowdown_rows) / slowdown_len, 3)
+            if slowdown_len else None,
+            "share_slow": round(sum(l for l, jam, _, _ in measured if jam >= JAM_SLOW) / total, 3),
+            "share_congested": round(
+                sum(l for l, jam, _, _ in measured if jam >= JAM_CONGESTED) / total, 3),
+        }
+
+    cur.execute(CIRCLE_PROFILE_SQL, params)
+    profile = {row[0]: row[1:] for row in cur.fetchall()}
+    typical = [
+        {
+            "window": key,
+            "label": label,
+            "avg_jam": None if key not in profile else round(profile[key][0], 2),
+            "avg_slowdown": None if key not in profile or profile[key][1] is None
+            else round(profile[key][1], 3),
+        }
+        for key, label in TRAFFIC_WINDOWS
+    ]
+
+    return {**info, "segments": segments, "stats": stats, "typical": typical,
+            "message": None if segments else "A körben nincs mért útszakasz."}
+
+
+M_PER_DEG_LAT = 110574.0
+
+
+def m_per_deg_lon(lat):
+    import math
+
+    return 111320.0 * math.cos(math.radians(lat))
+
+
+def noise_window(meta, lat, lng, radius):
+    import math
+
+    import numpy as np
+
+    mx = m_per_deg_lon(lat)
+    dlat, dlon = radius / M_PER_DEG_LAT, radius / mx
+    py, px = meta["pixel_lat"], meta["pixel_lon"]
+
+    r0 = max(0, math.floor((meta["north"] - (lat + dlat)) / py))
+    r1 = min(meta["height"], math.ceil((meta["north"] - (lat - dlat)) / py))
+    c0 = max(0, math.floor((lng - dlon - meta["west"]) / px))
+    c1 = min(meta["width"], math.ceil((lng + dlon - meta["west"]) / px))
+    if r0 >= r1 or c0 >= c1:
+        return None
+
+    row_lat = meta["north"] - (np.arange(r0, r1) + 0.5) * py
+    col_lon = meta["west"] + (np.arange(c0, c1) + 0.5) * px
+    dy = (row_lat - lat)[:, None] * M_PER_DEG_LAT
+    dx = (col_lon - lng)[None, :] * mx
+    return r0, r1, c0, c1, dx * dx + dy * dy <= radius * radius
+
+
+def circle_noise(lat, lng, radius):
+    import math
+
+    try:
+        meta, classes = noise_files()
+    except HTTPException as err:
+        return {"message": err.detail}
+
+    window = noise_window(meta, lat, lng, radius)
+    if window is None:
+        return {"message": "A kör a zajtérkép területén kívül esik."}
+    r0, r1, c0, c1, mask = window
+
+    pixel_m2 = meta["pixel_lat"] * M_PER_DEG_LAT * meta["pixel_lon"] * m_per_deg_lon(lat)
+    circle_pixels = max(int(mask.sum()), round(math.pi * radius * radius / pixel_m2))
+
+    labels = meta["band_labels"]
+    n_bands = len(labels)
+    block = classes[:, r0:r1, c0:c1]
+
+    combined = block[0][mask]
+    counts = [int((combined == band).sum()) for band in range(n_bands)]
+    known = sum(counts)
+    if known == 0:
+        return {"message": "A körben nincs zajadat."}
+
+    band_55 = labels.index("55–60")
+    band_65 = labels.index("65–70")
+    sources = []
+    for name, layer in zip(meta["layers"][1:], block[1:]):
+        values = layer[mask]
+        sources.append({
+            "layer": name,
+            "share_55": round(int(((values >= band_55) & (values < n_bands)).sum()) / circle_pixels, 3),
+        })
+
+    return {
+        "bands": [
+            {"label": label, "color": color, "share": round(count / circle_pixels, 3)}
+            for label, color, count in zip(labels, meta["band_colors"], counts)
+        ],
+        "no_data": round(1 - known / circle_pixels, 3),
+        "share_55": round(sum(counts[band_55:]) / circle_pixels, 3),
+        "share_65": round(sum(counts[band_65:]) / circle_pixels, 3),
+        "sources": sources,
+        "overlay": {
+            "north": meta["north"] - r0 * meta["pixel_lat"],
+            "south": meta["north"] - r1 * meta["pixel_lat"],
+            "west": meta["west"] + c0 * meta["pixel_lon"],
+            "east": meta["west"] + c1 * meta["pixel_lon"],
+        },
+        "source": meta["source"],
+    }
+
+
+@app.get("/api/circle/noise.png")
+def circle_noise_png(lat: float, lng: float, radius: float = 1000):
+    import io
+    import math
+
+    import numpy as np
+    from fastapi.responses import Response
+    from PIL import Image
+
+    check_radius(radius)
+    meta, classes = noise_files()
+    window = noise_window(meta, lat, lng, radius)
+    if window is None:
+        raise HTTPException(404, "A kör a zajtérkép területén kívül esik.")
+    r0, r1, c0, c1, mask = window
+
+    n_bands = len(meta["band_labels"])
+    band = np.where(mask, classes[0, r0:r1, c0:c1], 0)
+    band = np.where((band >= meta["display_min_band"]) & (band < n_bands), band, 0).astype(np.uint8)
+
+    h = r1 - r0
+    north = meta["north"] - r0 * meta["pixel_lat"]
+    south = meta["north"] - r1 * meta["pixel_lat"]
+
+    def merc(value):
+        return math.log(math.tan(math.pi / 4 + math.radians(value) / 2))
+
+    y_top, y_bottom = merc(north), merc(south)
+    rows = np.empty(h, int)
+    for i in range(h):
+        y = y_top + (i + 0.5) / h * (y_bottom - y_top)
+        row_lat = math.degrees(2 * math.atan(math.exp(y)) - math.pi / 2)
+        rows[i] = min(h - 1, max(0, int((north - row_lat) / meta["pixel_lat"])))
+
+    img = Image.fromarray(band[rows], mode="P")
+    palette = [0, 0, 0]
+    for i in range(1, 256):
+        color = meta["band_colors"][i] if i < n_bands else "#000000"
+        palette.extend(int(color[k:k + 2], 16) for k in (1, 3, 5))
+    img.putpalette(palette)
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG", optimize=True, transparency=0)
+    return Response(buffer.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "max-age=86400"})
+
+
+def circle_air(cur, params, period):
+    cur.execute(CIRCLE_AIR_GRID_SQL, {**params, "period": period})
+    points = cur.fetchall()
+
+    model = None
+    if points:
+        weights = [1 / max(dist, 50.0) ** 2 for dist, _, _ in points]
+        total = sum(weights)
+        score = sum(w * s for w, (_, s, _) in zip(weights, points)) / total
+        components = {}
+        for pollutant in ("PM2.5", "PM10", "NO2"):
+            pairs = [(w, float(c[pollutant])) for w, (_, _, c) in zip(weights, points)
+                     if c and c.get(pollutant) is not None]
+            if pairs:
+                components[pollutant] = round(sum(w * v for w, v in pairs) / sum(w for w, _ in pairs), 1)
+        model = {
+            "score": round(score, 2),
+            "category": air_category(score),
+            "components": components,
+            "nearest_point_m": round(min(dist for dist, _, _ in points)),
+        }
+
+    cur.execute(CIRCLE_AIR_STATION_SQL, {**params, "period": period})
+    row = cur.fetchone()
+    station = None
+    if row:
+        name, station_type, dist, score, dominant, components = row
+        station = {
+            "name": name,
+            "type": station_type,
+            "distance_m": round(dist),
+            "score": None if score is None else round(score, 2),
+            "category": air_category(score),
+            "dominant": dominant,
+            "components": components or {},
+        }
+
+    return {
+        "period": period,
+        "model": model,
+        "station": station,
+        "message": None if model or station else
+        "Nincs kiszámolt levegőindex (futtasd a refresh_profiles.py-t).",
+    }
+
+
+def circle_real_estate(cur, params):
+    cur.execute("SELECT max(year) FROM real_estate_prices")
+    year = cur.fetchone()[0]
+    if year is None:
+        return {"message": "Nincs lakásár-adat."}
+    params = {**params, "year": year}
+
+    cur.execute(CIRCLE_AREAS_SQL, params)
+    areas = cur.fetchall()
+    cur.execute(CIRCLE_STREETS_SQL, params)
+    streets = cur.fetchall()
+
+    center = next((a for a in areas if a[4]), None)
+    priced = [(overlap, price) for _, _, _, overlap, _, price, _ in areas if price is not None]
+    covered = sum(overlap for overlap, _ in priced)
+    all_overlap = sum(a[3] for a in areas)
+
+    street_n = sum(n or 1 for _, _, _, n in streets)
+    return {
+        "year": year,
+        "center_area": None if center is None else {
+            "area_key": center[0], "name": center[1], "price": center[5], "n": center[6],
+        },
+        "area_avg": round(sum(o * p for o, p in priced) / covered) if covered else None,
+        "area_coverage": round(covered / all_overlap, 3) if all_overlap else 0,
+        "areas": [
+            {"name": name, "price": price, "share": round(overlap / all_overlap, 3)}
+            for _, name, _, overlap, _, price, _ in areas
+        ] if all_overlap else [],
+        "streets": {
+            "count": len(streets),
+            "avg": round(sum(p * (n or 1) for _, _, p, n in streets) / street_n) if streets else None,
+            "min": min((p for _, _, p, _ in streets), default=None),
+            "max": max((p for _, _, p, _ in streets), default=None),
+            "list": [{"street": s, "price": p, "n": n} for s, _, p, n in streets[:8]],
+        },
+        "source": f"KSH Ingatlanadattár {year}",
+    }
+
+
+CLASSES_SQL = """
+    SELECT ST_AsGeoJSON(h.geom, 5), c.hex_id, c.cluster
+    FROM hex_class c
+    JOIN hex_grid h ON h.id = c.hex_id
+"""
+
+CLASS_SUMMARY_SQL = """
+    SELECT cluster, label, n_hex, profile, price_median, computed_at
+    FROM class_summary ORDER BY cluster
+"""
+
+CIRCLE_CLASSES_SQL = f"""
+    WITH {CIRCLE_CTE}
+    SELECT c2.cluster,
+           sum(ST_Area(ST_Intersection(h.geom, c.g)::geography)) AS m2,
+           bool_or(ST_Intersects(h.geom, c.pt)) AS has_center
+    FROM hex_grid h
+    CROSS JOIN c
+    LEFT JOIN hex_class c2 ON c2.hex_id = h.id
+    WHERE ST_Intersects(h.geom, c.g)
+    GROUP BY c2.cluster
+"""
+
+
+def class_summaries(cur):
+    cur.execute(CLASS_SUMMARY_SQL)
+    return [
+        {"cluster": c, "label": label, "n_hex": n, "profile": profile,
+         "price_median": price, "computed_at": iso(at)}
+        for c, label, n, profile, price, at in cur.fetchall()
+    ]
+
+
+@app.get("/api/classes")
+def classes():
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            summary = class_summaries(cur)
+            if not summary:
+                raise HTTPException(404, "Nincs osztályozás: futtasd a scripts/classify.py-t.")
+            cur.execute(CLASSES_SQL)
+            rows = cur.fetchall()
+            cur.execute("SELECT k FROM class_k_metrics WHERE chosen")
+            chosen = cur.fetchone()
+    finally:
+        conn.close()
+    return {
+        "k": chosen[0] if chosen else len(summary),
+        "classes": summary,
+        "hexes": feature_collection(rows, ["hex_id", "cluster"]),
+    }
+
+
+def circle_classes(cur, params):
+    cur.execute("SELECT to_regclass('class_summary') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return None
+    summary = {s["cluster"]: s for s in class_summaries(cur)}
+    if not summary:
+        return None
+    cur.execute(CIRCLE_CLASSES_SQL, params)
+    rows = cur.fetchall()
+    total = sum(m2 for _, m2, _ in rows) or 1
+    center = next((c for c, _, has_center in rows if has_center), None)
+    return {
+        "center": None if center is None else {
+            "cluster": center, "label": summary[center]["label"]},
+        "shares": [
+            {"cluster": c, "label": summary[c]["label"] if c in summary else None,
+             "share": round(m2 / total, 3)}
+            for c, m2, _ in sorted(rows, key=lambda r: -r[1])
+        ],
+    }
+
+
 if __name__ == "__main__":
     import uvicorn
-
     uvicorn.run(app, host="127.0.0.1", port=8000)
